@@ -7,7 +7,7 @@
 
 > **当前版本：v1.9.53** ｜ **适配目标应用：番茄畅听 `6.8.4.32`（versionCode `684`）实测通过**
 > 框架要求：Root + Vector 或 LSPosed（xposedminversion 82，Android 8.0+）
-> ⬇️ **下载**：[主仓 Release v1.9.52](https://github.com/guoxpeng/fanqie-purify/releases/latest) ｜ 校验 `sha256 cd858560493cdbc4a8e8ac3abf12abb8a39b20a68e2349c3fd3edf44a4982735`
+> ⬇️ **下载**：[主仓 Release v1.9.53](https://github.com/guoxpeng/fanqie-purify/releases/latest) ｜ 校验 `sha256 38deb2c8ad1bdd942bd48517fec95ce8a93fa9ea95e65df4996ffdc193efe229`
 
 > ⚠️ **已知现象（不是模块的 BUG）**：番茄畅听播放时，Motorola 机型顶部会出现一条**纯黑胶囊**。
 > 那是系统 UI 的「媒体灵动岛」折叠态，内容槽只接受特权应用写入，第三方 App 填不进去。
@@ -239,7 +239,7 @@ bash module/build_local.sh        # 产物：module-local.apk，可直接 adb in
 - **做法**：编译 → d8 出 `classes.dex` → 替换进**上一版已签名 APK**（保留其资源与清单，省掉 aapt2 重打包）→ 就地补丁二进制清单里的 `versionCode`/`versionName` → 用**同一个 keystore** 重新做 v1+v2 签名，所以能直接 `adb install -r` 覆盖安装
 - **可覆盖的环境变量**：`ANDROID_JAR` / `R8_JAR` / `APKSIG_JAR` / `BCPROV_JAR` / `BCPKIX_JAR` / `TEMPLATE_APK`（上一版模块 APK，须与本机安装的是同一签名）/ `KEYSTORE` / `WORK`
 - 仓库里附带的 `fanqie-enhance-*.apk` 既是成品，也是下一次构建的 `TEMPLATE_APK`
-- **模板按版本号取最大的那个**：当前是 `fanqie-enhance-v1.9.52.apk` —— 开发机实测通过的那一版，作为**产物基准**
+- **模板按版本号取最大的那个**：当前是 `fanqie-enhance-v1.9.53.apk` —— 开发机实测通过的那一版，作为**产物基准**
 - ⚠️ **本地产物与 CI 产物不一定是同一个二进制**：`--lib android.jar` 不同 —— 本地默认用 Gradle 缓存里那个**裁剪版**（不含 `java.lang.*` 桩），CI 用官方 platform-34 的**完整版**。d8 因此做出等价的编码选择差异（`filled-new-array` vs `new-array` + `aput-object`、`invokeinterface CharSequence.toString()` vs `invokevirtual Object.toString()`），dex 会差几百字节。两者**功能完全等价**（类 / 方法 / 字符串 / 字段完全相同，只差 1 条 method 引用），但 sha256 不同。若要逐字节复现 CI 产物，把 `ANDROID_JAR` 指向官方 platform-34 的 `android.jar`
 - 正因为这个差异，**对外发布的永远是仓库里这份本地构建的模板包**，不是 CI 现场编译的产物（见下文方式三）
 
