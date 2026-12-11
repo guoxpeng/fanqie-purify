@@ -385,6 +385,8 @@ public class MainHook implements IXposedHookLoadPackage {
      * 做结构校验，命中不了再走后台 dex 扫描（scanReaderAdLineFactoryAsync）。
      */
     private static final String[] READER_AD_LINE_FACTORY_CANDIDATES = {
+            "m52.q",   // 6.8.4.32 (684) —— 返回类型仍是 AddShortcutLine/ButtonLine/BuyVipEntranceLine，
+                       //                 但方法名整体平移成 b/c/d（见 hookReaderAdLineFactoryClass）
             "x32.q",   // 6.7.6.32 (676) —— 已反汇编确认：a/b/c -> AddShortcutLine/ButtonLine/BuyVipEntranceLine
             "f32.q",   // 6.7.2.32 (672) 及更早
     };
@@ -427,39 +429,79 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!"com.xs.fm".equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log("[" + TAG + "] v1.9.52-680 加载: process=" + lpparam.processName);
+        XposedBridge.log("[" + TAG + "] v1.9.53-684 加载: process=" + lpparam.processName);
         this.appCl = lpparam.classLoader;
-        hookActivityBlocker();
-        hookDialogBlocker();
-        hookShortcutCleaner();
-        hookAdSignals();
-        hookKnownAdViews();
-        hookDialogFragmentBlocker();
-        hookTextViewAdFilter();
-        hookListeningChapterAd();      // v1.9.6 新增：听书章节完毕广告拦截
-        hookAdPopupOverlay();            // v1.9.6 新增：听书页广告浮层兜底拦截
-        hookAbsQueueBottomSheetDialog(); // v1.9.7 新增：拦截语音领金币等走 silk subwindow 的 BottomSheet 广告
-        hookSilkSubwindowManager();      // v1.9.7 新增：拦截页面弹窗广告（silk subwindow 中央调度）
-        hookMusicPatchAd();              // v1.9.9 新增：拦截听歌页 Lynx 贴片视频广告（看小视频免广告）
-        hookAdConfigGate();              // v1.9.11 新增：广告位总闸（源码级，从源头拦截被动广告位）
-        hookLynxAdBlocker();             // v1.9.12 新增：阅读页 Lynx 广告场景拦截（reader_lynx_video_ad 等）
-        hookOneStopReaderAd();           // v1.9.14 新增：从源头关闭阅读页 OneStop 一站式广告（去空白）
-        hookReaderAdLineFactory();       // v1.9.18 新增：从源头屏蔽章节末广告入口行（看小视频免30分钟广告等）
-        hookVipPromotionPopup();         // v1.9.19 新增：从源头屏蔽首页 VIP 促销全屏弹层
-        hookFloatingPromoWindows();      // v1.9.22 新增：非 Dialog 的促销悬浮窗兜底（会员促销弹层）
-        hookMainRecommendFloat();        // v1.9.24 新增：首页「推荐悬浮窗/推荐插屏」源头拦截（双11 运营浮窗）
-        hookVoiceCastBlocker();          // v1.9.23 新增：屏蔽「金币已到账…」语音播报广告
-        hookAudioAdManager();            // v1.9.24 新增：章节结束语音广告（AudioAdManager/TTS）
-        hookPlayerUrlBlocker();          // v1.9.26 新增：播放器数据源兜底（warningtone/novel-tts 音频）
-        hookListenTimeGate();            // v1.9.29 新增：畅听时长/全天畅听特权伪装（点听书不再被「时长已用完」拦停）
-        hookCoinSheetPages();            // v1.9.38 新增：拦截 680 赚金币浮层（从下往上占满屏）
-        // v1.9.42：MediaStyle 注入 + 灵动岛 opt-out 全部移除。
-        // 干净 A/B 实测(2026-11-20)：模块日志 0 条(彻底无 hook)时黑条像素 1310，与装模块完全相同
-        // → 黑条是 Motorola SystemUI 灵动岛的预留黑底，与模块代码无关。模块恢复为纯广告拦截，不再碰通知。
-        // v1.9.43：真正根因已定位（Peek 内容槽空 + 容器深色默认背景），改为给番茄通知补 live content 字段。
-        hookLiveContentPeekData();
-        scheduleAdSignalRetry();
-        scheduleMineTreeDump();          // v1.9.21 诊断：抓「我的」页视图树
+
+        // ================= v1.9.53 启动性能重构 =================
+        // 现象：升级到 6.8.4.32 后冷启动「黑屏等半天」。实测同一台机器：
+        //   模块启用   Displayed +4s600ms（Skipped 47 frames）
+        //   模块禁用   Displayed +596ms
+        // 定位：hook **注册**本身只花 8ms（日志 10.569→10.577 全打完），慢的是注册过程中
+        //   反复 findClass 触发的类加载 —— 25 组 hook 每组几个类，单次几十~几百 ms，
+        //   加上 expandVariants 在主线程枚举 18 万类名跑 5 遍，累计 4 秒全压在启动主线程上。
+        // 方案：只把「必须第一时间生效」的几组留在同步路径，其余挪到后台线程顺序注册。
+        //   前台因此能先跑起来，广告从源头拦截的主力（AdConfigManager 总闸 / Dialog /
+        //   View 构造）仍然在任何页面渲染之前就已经挂好。
+        long __t0 = System.currentTimeMillis();
+        hookActivityBlocker();     // 广告 Activity 跳转拦截（必须在任何页面起来前）
+        long __t1 = System.currentTimeMillis();
+        hookDialogBlocker();       // Dialog 弹窗（含促销弹层）
+        long __t2 = System.currentTimeMillis();
+        hookAdConfigGate();        // 广告位总闸（源码级，最关键的一层）
+        long __t3 = System.currentTimeMillis();
+        hookKnownAdViews();        // 广告 View 构造 + ViewGroup.addView / setVisibility 拦截
+        long __t4 = System.currentTimeMillis();
+        hookTextViewAdFilter();    // 文本广告
+        long __t5 = System.currentTimeMillis();
+        hookListenTimeGate();      // 畅听时长伪装（用户点开就要用，不能延后）
+        long __t6 = System.currentTimeMillis();
+        XposedBridge.log("[" + TAG + "] ⏱ 同步hook耗时(ms): activity=" + (__t1 - __t0)
+                + " dialog=" + (__t2 - __t1) + " adGate=" + (__t3 - __t2)
+                + " views=" + (__t4 - __t3) + " text=" + (__t5 - __t4)
+                + " listen=" + (__t6 - __t5) + " 合计=" + (__t6 - __t0));
+
+        // 其余全部丢后台线程，逐个注册、彼此让步，不占主线程
+        final Runnable[] deferred = {
+                new Runnable() { public void run() { hookShortcutCleaner(); } },
+                new Runnable() { public void run() { hookAdSignals(); } },
+                new Runnable() { public void run() { hookDialogFragmentBlocker(); } },
+                new Runnable() { public void run() { hookListeningChapterAd(); } },      // v1.9.6
+                new Runnable() { public void run() { hookAdPopupOverlay(); } },          // v1.9.6
+                new Runnable() { public void run() { hookAbsQueueBottomSheetDialog(); } }, // v1.9.7
+                new Runnable() { public void run() { hookSilkSubwindowManager(); } },    // v1.9.7
+                new Runnable() { public void run() { hookMusicPatchAd(); } },            // v1.9.9
+                new Runnable() { public void run() { hookLynxAdBlocker(); } },           // v1.9.12
+                new Runnable() { public void run() { hookOneStopReaderAd(); } },         // v1.9.14
+                new Runnable() { public void run() { hookReaderAdLineFactory(); } },     // v1.9.18
+                new Runnable() { public void run() { hookVipPromotionPopup(); } },       // v1.9.19
+                new Runnable() { public void run() { hookFloatingPromoWindows(); } },    // v1.9.22
+                new Runnable() { public void run() { hookMainRecommendFloat(); } },      // v1.9.24
+                new Runnable() { public void run() { hookVoiceCastBlocker(); } },        // v1.9.23
+                new Runnable() { public void run() { hookAudioAdManager(); } },          // v1.9.24
+                new Runnable() { public void run() { hookPlayerUrlBlocker(); } },        // v1.9.26
+                new Runnable() { public void run() { hookCoinSheetPages(); } },          // v1.9.38
+                // v1.9.42/43：MediaStyle 注入 + 灵动岛 opt-out 已移除。
+                // 干净 A/B 实测(2026-11-20)：模块日志 0 条(彻底无 hook)时黑条像素 1310，与装模块完全相同
+                // → 黑条是 Motorola SystemUI 灵动岛的预留黑底，与模块代码无关。
+                new Runnable() { public void run() { hookLiveContentPeekData(); } },
+                new Runnable() { public void run() { scheduleAdSignalRetry(); } },
+                new Runnable() { public void run() { scheduleMineTreeDump(); } },        // v1.9.21 诊断
+        };
+        Thread defer = new Thread(new Runnable() {
+            @Override public void run() {
+                // 先让主线程把首屏画出来，再开始挂 —— 这段时间的广告由上面 6 组同步 hook 兜着
+                try { Thread.sleep(250); } catch (Throwable ignored) {}
+                int ok = 0;
+                for (Runnable r : deferred) {
+                    try { r.run(); ok++; } catch (Throwable ignored) {}
+                    try { Thread.sleep(4); } catch (Throwable ignored) {}
+                }
+                XposedBridge.log("[" + TAG + "] 延迟 hook 批次注册完成 " + ok + "/" + deferred.length
+                        + "（启动优化 v1.9.53）");
+            }
+        }, "fq-defer-hooks");
+        defer.setPriority(Thread.MIN_PRIORITY);
+        defer.start();
     }
 
     /**
@@ -3018,12 +3060,32 @@ public class MainHook implements IXposedHookLoadPackage {
         return false;
     }
 
-    /** 把 a/b/c 三个工厂方法短路成 null（调用方 u83.d.a 用 if-nez 判空，安全跳过） */
+    /**
+     * 把广告行工厂里「返回 {@code com.dragon.read.ad.*Line}」的方法全部短路成 null
+     * （调用方 {@code if-nez} 判空，安全跳过）。
+     *
+     * <p>v1.9.53 起不再写死方法名：6.8.4.32 里这三个方法**整体平移**成 b/c/d
+     * （旧版是 a/b/c），写死 {a,b,c} 会漏掉 d —— 而 d 正是
+     * {@code BuyVipEntranceLine}（章节末「买 VIP 入口行」），漏了它等于这个广告位没净化。
+     * 方法与 {@link #isReaderAdLineFactory} 同源：都用**返回类型**做判据，混淆怎么改名都认得出。
+     */
     private void hookReaderAdLineFactoryClass(final Class<?> q, final String clsName) {
         if (q == null || readerAdLineHooked) return;
         readerAdLineHooked = true;
-        final String[] methods = {"a", "b", "c"};
-        for (final String m : methods) {
+        final LinkedHashSet<String> names = new LinkedHashSet<>();
+        try {
+            for (java.lang.reflect.Method m : q.getDeclaredMethods()) {
+                String rn = m.getReturnType().getName();
+                if (rn.startsWith("com.dragon.read.ad.") && rn.endsWith("Line")) names.add(m.getName());
+            }
+        } catch (Throwable ignored) {}
+        if (names.isEmpty()) {
+            // 反射取不到方法表时退回历史方法名，至少不空转
+            names.add("a");
+            names.add("b");
+            names.add("c");
+        }
+        for (final String m : names) {
             try {
                 XposedBridge.hookAllMethods(q, m, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
@@ -3042,7 +3104,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 });
             } catch (Throwable ignored) {}
         }
-        XposedBridge.log("[" + TAG + "] ✅ 阅读页广告入口行工厂拦截已挂载: " + clsName + ".a/b/c");
+        XposedBridge.log("[" + TAG + "] ✅ 阅读页广告入口行工厂拦截已挂载: " + clsName + "."
+                + names.toString().replaceAll("[\\[\\] ]", ""));
     }
 
     /**
@@ -3091,23 +3154,39 @@ public class MainHook implements IXposedHookLoadPackage {
         t.start();
     }
 
-    /** 取出当前 App 所有 dex 里的类名（BaseDexClassLoader.pathList.dexElements[].dexFile） */
+    /**
+     * 取出当前 App 所有 dex 里的类名（BaseDexClassLoader.pathList.dexElements[].dexFile）
+     *
+     * <p>v1.9.53 性能修复：这个方法要枚举 **18 万个类名**，而 {@link #expandVariants}
+     * 一次启动里会被调用 5 次 → 以前等于把同样的枚举做 5 遍（实测占启动约 1.2 秒）。
+     * 类名集合在进程生命周期内不会变（dex 文件是静态的），所以只枚举一次并缓存。
+     * 加 volatile + 双重检查：{@link #scanReaderAdLineFactoryAsync} 在后台线程也会调它。
+     */
+    private volatile List<String> dexClassNamesCache = null;
+    private final Object dexClassNamesLock = new Object();
+
     private List<String> dexClassNames() {
-        List<String> out = new ArrayList<>();
-        try {
-            Object pathList = XposedHelpers.getObjectField(appCl, "pathList");
-            Object[] elements = (Object[]) XposedHelpers.getObjectField(pathList, "dexElements");
-            for (Object el : elements) {
-                Object df = null;
-                try { df = XposedHelpers.getObjectField(el, "dexFile"); } catch (Throwable ignored) {}
-                if (!(df instanceof dalvik.system.DexFile)) continue;
-                Enumeration<String> en = ((dalvik.system.DexFile) df).entries();
-                while (en.hasMoreElements()) out.add(en.nextElement());
+        List<String> cached = dexClassNamesCache;
+        if (cached != null) return cached;
+        synchronized (dexClassNamesLock) {
+            if (dexClassNamesCache != null) return dexClassNamesCache;
+            List<String> out = new ArrayList<>();
+            try {
+                Object pathList = XposedHelpers.getObjectField(appCl, "pathList");
+                Object[] elements = (Object[]) XposedHelpers.getObjectField(pathList, "dexElements");
+                for (Object el : elements) {
+                    Object df = null;
+                    try { df = XposedHelpers.getObjectField(el, "dexFile"); } catch (Throwable ignored) {}
+                    if (!(df instanceof dalvik.system.DexFile)) continue;
+                    Enumeration<String> en = ((dalvik.system.DexFile) df).entries();
+                    while (en.hasMoreElements()) out.add(en.nextElement());
+                }
+            } catch (Throwable t) {
+                XposedBridge.log("[" + TAG + "] 枚举 dex 类名失败: " + t);
             }
-        } catch (Throwable t) {
-            XposedBridge.log("[" + TAG + "] 枚举 dex 类名失败: " + t);
+            dexClassNamesCache = out;
+            return out;
         }
-        return out;
     }
 
     /**
@@ -3136,14 +3215,34 @@ public class MainHook implements IXposedHookLoadPackage {
                 boolean tailSingleLower = tail.length() == 1 && tail.charAt(0) >= 'a' && tail.charAt(0) <= 'z';
                 // 父包 -> 正则：逐段拼，遇到 kN 段(k+数字)用 k\\d+ 通配以适配 KMP 升版
                 StringBuilder prx = new StringBuilder();
+                // ★ v1.9.53 性能修复：18 万类名 × 每个 seed 跑一遍正则 = 实测 3.2 秒（启动黑屏的元凶）。
+                //   正则只用来筛「同父包 + 末段形态」，而父包里绝大多数段是固定字面量 ——
+                //   先算出一个**纯字面量前缀**（遇到 k\\d+ 通配段就停），用 startsWith 把 18 万条
+                //   刷到几十条，再跑正则。语义完全等价（startsWith 只是 matches 的必要条件）。
+                String fixedPrefix = "";
+                for (String seg : parent.substring(0, parent.length() - 1).split("\\.")) {
+                    if (seg.matches("k\\d+")) break;       // 通配段之后不再能精确匹配
+                    fixedPrefix = fixedPrefix + seg + ".";
+                }
                 for (String seg : parent.substring(0, parent.length() - 1).split("\\.")) {
                     if (prx.length() > 0) prx.append("\\.");
                     if (seg.matches("k\\d+")) prx.append("k\\d+");
                     else prx.append(java.util.regex.Pattern.quote(seg));
                 }
-                String tailPat = tailSingleLower ? "[a-z]" : java.util.regex.Pattern.quote(tail);
+                String tailPat;
+                if (tailSingleLower) {
+                    tailPat = "[a-z]";
+                } else if (tail.matches("[a-z][0-9]")) {
+                    // v1.9.53：R8 也会把「字母+数字」的尾缀整体平移（6.8.0.32 的 wholeday.u0
+                    // → 6.8.4.32 的 wholeday.c1）。保持同样的「字母+数字」形态做通配，
+                    // 不扩散到单字母类，避免把无关类拉进来。
+                    tailPat = "[a-z][0-9]";
+                } else {
+                    tailPat = java.util.regex.Pattern.quote(tail);
+                }
                 java.util.regex.Pattern pat = java.util.regex.Pattern.compile(prx + "\\." + tailPat);
                 for (String cn : all) {
+                    if (!cn.startsWith(fixedPrefix)) continue;
                     if (!pat.matcher(cn).matches()) continue;
                     if (!cn.equals(seed)) out.add(cn);
                 }
@@ -3194,7 +3293,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 any = true;
             }
         } catch (Throwable ignored) {}
-        // ② 兜底：促销弹层类 i23.d0 直接 show 时压掉
+        // ② 兜底：促销弹层类直接 show 时压掉
+        //    类名每版都换（6.7.2.32=i23.d0 → 6.8.4.32=r93.d0），且新旧名可能被复用到无关类上，
+        //    所以用候选数组 + 运行时校验「确实是 showVipPromotionPopup 里 new 出来的那个」。
+        //    6.8.4.32 实测：showVipPromotionPopup 字节码里 new-instance Lr93/d0，父类仍是
+        //    com.dragon.read.widget.dialog.i —— i23.d0 在这个版本已变成继承 Object 的无关类。
+        final String[] PROMO_DLG_CLASSES = {"r93.d0", "i23.d0"};
         try {
             Class<?> dlgBase = XposedHelpers.findClassIfExists(
                     "com.dragon.read.widget.dialog.i", appCl);
@@ -3202,10 +3306,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(dlgBase, "show", new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (param.thisObject != null
-                                    && "i23.d0".equals(param.thisObject.getClass().getName())) {
+                            if (param.thisObject == null) return;
+                            String n = param.thisObject.getClass().getName();
+                            if (java.util.Arrays.asList(PROMO_DLG_CLASSES).contains(n)) {
                                 param.setResult(null);
-                                XposedBridge.log("[" + TAG + "] 🚫 已拦截VIP促销弹层 show(): i23.d0");
+                                XposedBridge.log("[" + TAG + "] 🚫 已拦截VIP促销弹层 show(): " + n);
                             }
                         } catch (Throwable ignored) {}
                     }
@@ -4314,6 +4419,25 @@ public class MainHook implements IXposedHookLoadPackage {
         final Handler h = new Handler(Looper.getMainLooper());
         try {
             XposedHelpers.findAndHookMethod(Dialog.class, "show", new XC_MethodHook() {
+                /**
+                 * v1.9.53：类名命中直接在 show 之前短路，不再「先 show 再 dismiss」——
+                 * 后者对 Compose 弹窗会闪一帧（截图里能看到卡片和按钮已经画出来了）。
+                 */
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Dialog dlg = (Dialog) param.thisObject;
+                        if (dlg == null) return;
+                        String name = dlg.getClass().getName();
+                        if (isBlockedDialogClass(name)) {
+                            param.setResult(null);   // 不 show
+                            if (loggedDialogClasses.add("BLOCK:" + name)) {
+                                XposedBridge.log("[" + TAG + "] 🚫 已拦截弹窗(类名,未显示): " + name);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
@@ -4325,22 +4449,8 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (loggedDialogClasses.add(name)) {
                             XposedBridge.log("[" + TAG + "] Dialog.show 观测到类: " + name);
                         }
-                        boolean classHit = name.contains("luckycat") || name.contains("Lucky")
-                                || name.contains("Update") || name.contains("Upgrade")
-                                || name.contains("AdDialog") || name.contains("AdPop")
-                                || name.contains("Advert") || name.contains("VipPaying")
-                                || name.contains("UnlockTime") || name.contains("Coin")
-                                || name.contains("Reward") || name.contains("Task")
-                                || name.contains("Welfare") || name.contains("RedPacket")
-                                || name.contains("Sign") || name.contains("Invite")
-                                || name.contains("Mall") || name.contains("Shop")
-                                || name.contains("Promo") || name.contains("Promotion")
-                                || name.contains("VipPromo") || name.contains("VipPopup")
-                                // v1.9.23：广告模块自己的弹窗（逆向：com.dragon.read.admodule.adfm.unlocktime.ui.* 共 8 个）
-                                || name.contains("admodule") || name.contains("unlocktime");
-                        if (classHit) {
-                            dlg.dismiss();
-                            XposedBridge.log("[" + TAG + "] 已拦截弹窗(类名): " + name);
+                        if (isBlockedDialogClass(name)) {
+                            try { dlg.dismiss(); } catch (Throwable ignored) {}
                             return;
                         }
                         // v1.9.22：Lynx/自绘促销弹层是异步渲染的，且文案只落在 content-desc 上
@@ -4370,6 +4480,37 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("[" + TAG + "] Dialog 拦截器失败: " + t);
         }
+    }
+
+    /**
+     * 弹窗类名黑名单。命中即不 show。
+     *
+     * <p>注意这里**只认类名**，不认文案 —— 6.8.4.32 的「开会员无需看广告」弹窗是
+     * Jetpack Compose 自绘（decorView 下是 ComposeView），进程内没有任何
+     * {@code android.widget.TextView} 实例，所以 {@link #findBadDialogText} /
+     * {@link #findPromoPopupText} 这类遍历 TextView 的判据对它永远返回 null。
+     */
+    private boolean isBlockedDialogClass(String name) {
+        if (name == null) return false;
+        return name.contains("luckycat") || name.contains("Lucky")
+                || name.contains("Update") || name.contains("Upgrade")
+                || name.contains("AdDialog") || name.contains("AdPop")
+                || name.contains("Advert") || name.contains("VipPaying")
+                || name.contains("UnlockTime") || name.contains("Coin")
+                || name.contains("Reward") || name.contains("Task")
+                || name.contains("Welfare") || name.contains("RedPacket")
+                || name.contains("Sign") || name.contains("Invite")
+                || name.contains("Mall") || name.contains("Shop")
+                || name.contains("Promo") || name.contains("Promotion")
+                || name.contains("VipPromo") || name.contains("VipPopup")
+                // v1.9.23：广告模块自己的弹窗（逆向：com.dragon.read.admodule.adfm.unlocktime.ui.* 共 8 个）
+                || name.contains("admodule") || name.contains("unlocktime")
+                // v1.9.53：6.8.4.32 的「开会员无需看广告 / 1元开通」弹窗（Compose 自绘）。
+                //  依据：全 dex 只有一处 new-instance Lbg4/b;（kg4.n.p），是该弹窗专用类，
+                //  不是通用弹窗骨架，按类名拦不会误伤别的弹窗。
+                //  ⚠ 下个版本类名会变 —— 失效时的定位法：看 "Dialog.show 观测到类" 诊断日志里
+                //  新冒出来的类名，再用 tools/find_new_instances.py 确认它只被创建一次。
+                || "bg4.b".equals(name);
     }
 
     private String findBadDialogText(Dialog dlg) {
@@ -4625,12 +4766,31 @@ public class MainHook implements IXposedHookLoadPackage {
      */
     private void hookListenTimeGate() {
         // ① 全天畅听状态管理器：C() 恒 true（isListenWholeDay）
+        //    ⚠️ 6.8.4.32 实测：类名从 wholeday.u0 → wholeday.c1（KMP: kmp.v2.g0 → kmp.v2.w0），
+        //    方法名 C()/l() 不变。旧的 u0/g0 仍在 dex 里但已不是这个管理器（方法表变了），
+        //    对它 findAndHookMethod("C") 会抛 NoSuchMethodError。所以新版名字必须显式列出来 ——
+        //    expandVariants 的通配只覆盖「单字母尾缀」和「kN 段」，管不了 u0→c1 这种字母+数字平移。
         for (String cn : expandVariants(new String[]{
-                "com.dragon.read.admodule.adfm.unlocktime.wholeday.u0",
+                "com.dragon.read.admodule.adfm.unlocktime.wholeday.c1",        // 6.8.4.32 (684)
+                "com.dragon.read.admodule.adfm.unlocktime.wholeday.kmp.v2.w0", // 6.8.4.32 (684) KMP
+                "com.dragon.read.admodule.adfm.unlocktime.wholeday.u0",        // 6.8.0.32 (680) 及更早
                 "com.dragon.read.admodule.adfm.unlocktime.wholeday.kmp.v2.g0"})) {
+            Class<?> cls = null;
+            try { cls = XposedHelpers.findClassIfExists(cn, appCl); } catch (Throwable ignored) {}
+            if (cls == null) continue;
+            // 结构校验：必须真的是「全天畅听管理器」才动手 —— 判据是它有一个
+            // 返回 com.xs.fm.rpc.model.ListenTimeAdFreeInfo 的方法（原 l()）。
+            // 6.8.4.32 里 u0/g0 这两个旧名字仍被别的类占用，不校验就会 hook 到无关类并刷 NoSuchMethodError。
+            boolean isGate = false;
             try {
-                Class<?> cls = XposedHelpers.findClassIfExists(cn, appCl);
-                if (cls == null) continue;
+                for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
+                    if (m.getReturnType().getName().endsWith("ListenTimeAdFreeInfo")) { isGate = true; break; }
+                }
+            } catch (Throwable ignored) {}
+            if (!isGate) continue;
+            boolean any = false;
+            // 三个方法各自独立 try：以前串在一起，C() 挂掉会连带 l()/N() 都不挂
+            try {
                 XposedHelpers.findAndHookMethod(cls, "C", new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -4644,12 +4804,22 @@ public class MainHook implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
-                // l() 返回当前 ListenTimeAdFreeInfo，N() 是服务端状态回写
+                any = true;
+            } catch (Throwable t) {
+                XposedBridge.log("[" + TAG + "] 全天畅听 C() hook 失败(" + cn + "): " + t);
+            }
+            // l() 返回当前 ListenTimeAdFreeInfo，N() 是服务端状态回写
+            try {
                 XposedHelpers.findAndHookMethod(cls, "l", new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         forceAdFreeInfo(param.getResult(), "l()");
                     }
                 });
+                any = true;
+            } catch (Throwable t) {
+                XposedBridge.log("[" + TAG + "] 全天畅听 l() hook 失败(" + cn + "): " + t);
+            }
+            try {
                 XposedBridge.hookAllMethods(cls, "N", new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -4659,10 +4829,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         } catch (Throwable ignored) {}
                     }
                 });
-                XposedBridge.log("[" + TAG + "] ✅ 全天畅听特权伪装已挂载: " + cn);
-            } catch (Throwable t) {
-                XposedBridge.log("[" + TAG + "] 全天畅听伪装失败(" + cn + "): " + t);
-            }
+                any = true;
+            } catch (Throwable ignored) {}   // N() 在新版可能改名，静默跳过（l() 已经覆盖读路径）
+            if (any) XposedBridge.log("[" + TAG + "] ✅ 全天畅听特权伪装已挂载: " + cn);
         }
 
         // ② 网络模型实例构造即补丁，避免 App 缓存到 hasPrivilege=false

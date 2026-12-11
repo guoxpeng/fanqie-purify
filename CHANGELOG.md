@@ -2,6 +2,60 @@
 
 所有重要变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v1.9.53] - 2026-12-11
+
+### 适配番茄畅听 6.8.4.32（versionCode 684）
+
+实测设备 XT2611-1 升级到 6.8.4.32 后，42 处 hook 全部挂载、零失败。需要改的有四处，另有一次性
+能事故（启动黑屏 4.6 秒）一并修掉。
+
+- **★★★ 启动黑屏 4.6 秒 → 0.74 秒**（本次最大问题，用户实测「进去速度太慢，黑屏等半天」）
+  - 对照测量：模块禁用 `Displayed +596ms`，模块启用 `Displayed +4s600ms`（Skipped 47 frames）。
+  - 加计时后精确定位：同步 hook 6 组总耗时 3240ms，其中 **`hookListenTimeGate()` 独占 3236ms**，
+    其余 5 组加起来只有 4ms。
+  - 根因：`expandVariants()` 对每个 seed 都把**全部 18 万个类名**跑一遍正则。一次启动它被调用 5 次，
+    `hookListenTimeGate` 里两组 seed 合计 8 个 → 144 万次正则匹配。
+  - 修法两条：
+    ① `expandVariants` 先用「纯字面量父包前缀」做 `startsWith` 预筛（遇到 `k\d+` 通配段即停），
+       把 18 万条刷到几十条再跑正则 —— 语义等价（startsWith 是 matches 的必要条件），耗时 3236ms → 172ms；
+    ② `dexClassNames()` 加 volatile 缓存（dex 类名在进程生命周期内不变），避免反复枚举。
+  - 附带把 25 组 hook 拆成「同步 6 组（Activity/Dialog/广告位总闸/View/文本/畅听时长）+ 后台线程 21 组」，
+    避免注册过程里的类加载阻塞首屏。
+
+- **VIP 促销弹窗改成 Jetpack Compose 自绘**（首页冷启动「开会员无需看广告 / 1 个月会员卡 1 元」）
+  - 新版弹窗类从 `i23.d0`（继承 `com.dragon.read.widget.dialog.i`）换成 **`bg4.b`（直接继承 `android.app.Dialog`）**，
+    内容用 Compose 渲染（decorView 下是 `ComposeView`）。
+  - **关键坑**：整个弹层里没有一个 `android.widget.TextView` 实例，所以原有的按文案扫描
+    （`findBadDialogText` / `findPromoPopupText`）对它**永远返回 null**，文案特征表写得再全也没用。
+  - 修法：`hookDialogBlocker` 改为 `show` 之前按类名短路（不再「先 show 再 dismiss」，Compose 弹窗会闪一帧），
+    并把类名判据抽成 `isBlockedDialogClass()`。依据：全 dex 只有一处 `new-instance Lbg4/b;`（`kg4.n.p`），
+    是该弹窗专用类，按类名拦不会误伤其它弹窗。
+
+- **阅读页广告入口行工厂：`x32.q` → `m52.q`，且方法名整体平移 `a/b/c` → `b/c/d`**
+  - 旧实现把方法名写死成 `{"a","b","c"}`，在新版会**漏掉 `d`**，而 `d` 正是
+    `BuyVipEntranceLine`（章节末「买 VIP 入口行」）—— 等于这个广告位没净化。
+  - 改为按**返回类型**（`com.dragon.read.ad.*Line`）动态收集方法名再逐个挂，方法名怎么平移都能覆盖。
+    判据与 `isReaderAdLineFactory()` 同源，混淆改名也认得出。
+
+- **全天畅听管理器混淆名平移：`wholeday.u0` → `wholeday.c1`（KMP `kmp.v2.g0` → `kmp.v2.w0`）**
+  - 旧类名在新版 dex 里仍被别的类占用，`findAndHookMethod(cls,"C")` 抛 `NoSuchMethodError`，
+    而且这三个方法原先串在一个 try 里 —— `C()` 挂掉会连带 `l()`/`N()` 都不挂。
+  - 修法：显式补新版类名 + **每个方法独立 try** + 加结构校验（类里必须有返回
+    `ListenTimeAdFreeInfo` 的方法才动手），避免 hook 到同名无关类、也不再刷错误日志。
+  - `expandVariants` 顺带补了 `[a-z][0-9]` 形态的尾缀通配，下次这种平移可自动命中。
+
+### 新增排查工具（`tools/`）
+
+- `find_by_rettype.py` —— 按**方法返回类型/参数类型**反查类，用于混淆名整批重排后重新定位 hook 目标
+  （模块运行时用返回类型做判据，这是它的离线版）。
+- `find_new_instances.py` —— 扫出「谁 `new-instance` 了这个类」，定位弹窗/浮层的创建点，
+  判断某个混淆类是不是「专用类」（决定能不能安全地按类名拦）。
+- `audit_targets.py` —— 把 `MainHook.java` 里所有 hook 类名逐条拿到新 dex 里核对存在性。
+
+> 方法论：本次没有靠反复试错，而是「加计时 → 定位到单个函数 → 静态核实每个 hook 目标的方法表 →
+> 一次改完」。`hookAllMethods` 找不到方法时**不抛异常**，这类静默漏点必须靠离线核对 dex 方法表发现
+> （本次核对了 `N(Z,ListenTimeAdFreeInfo,Z,J)V`、`strategy.h.Q()V`、`p1.f`、silk `e`、OneStop `a`）。
+
 ## [v1.9.30] - 2026-10-28
 
 ### 适配番茄畅听 6.7.6.32（versionCode 676）
