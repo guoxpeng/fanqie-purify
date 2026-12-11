@@ -314,7 +314,7 @@ public class MainHook implements IXposedHookLoadPackage {
             "page_middle_ad",     // 信息流中插广告
             "reader_banner",      // 阅读页底部 banner
             "audio_patch_ad",     // 听书/听歌页贴片广告
-            "audio_patch_pre_ad", // 听书贴片前置广告
+            // "audio_patch_pre_ad" 已移除（6.8.4.32 实测：它是内容流开关位，拦了整页空白，见下方说明）
             "audio_info_flow",    // 听书信息流广告
             // ⚠️ "book_mall_feed_ad" 已移除：该广告位与听书页正常 UI（tab/三个点菜单）绑定，
             //    拦截会导致正常功能消失。商店图标改用 View 层定位隐藏。
@@ -325,9 +325,16 @@ public class MainHook implements IXposedHookLoadPackage {
             "audio_info_flow_ad",       // 听书信息流（676 改名）
             "audio_patch_chapter_ad",   // 章节间贴片
             "audio_patch_pause_ad",     // 暂停贴片
-            "audio_patch_wakeup_ad",    // 唤醒贴片
-            "music_feed_ad",            // 听歌信息流
-            "music_immersive_ad"        // 听歌沉浸流
+            "audio_patch_wakeup_ad"     // 唤醒贴片
+            // ⚠️ v1.9.53：`audio_patch_pre_ad` 也已移除。
+            //    6.8.4.32 实测：它是**首页/听歌页内容流的开关位**——拦掉它之后整页空白
+            //    （只剩底部 tab）。二分验证：只跳过 hookAdConfigGate 一项，首页文本数 4 → 46。
+            //    日志直接指认元凶：`🚫 已从源头拦截广告位: audio_patch_pre_ad`。
+            //    这类贴片广告改由 View 层隐藏（PRE_HIDE_RES_NAMES 里的 audio_patch_* 资源名），
+            //    不再走总闸。
+            // ⚠️ 累计教训：`book_mall_feed_ad`（早期）、`music_feed_ad`、`music_immersive_ad`、
+            //    `audio_patch_pre_ad` 四个位在 6.8.x 都同时承担「内容流可用性判断」。
+            //    以后换版本时，只要出现「页面整体空白」，第一件事就是看这条日志拦了哪个位。
     ));
 
     /**
@@ -443,47 +450,49 @@ public class MainHook implements IXposedHookLoadPackage {
         //   前台因此能先跑起来，广告从源头拦截的主力（AdConfigManager 总闸 / Dialog /
         //   View 构造）仍然在任何页面渲染之前就已经挂好。
         long __t0 = System.currentTimeMillis();
-        hookActivityBlocker();     // 广告 Activity 跳转拦截（必须在任何页面起来前）
+        if (!shouldSkip("hookActivityBlocker")) hookActivityBlocker();     // 广告 Activity 跳转拦截（必须在任何页面起来前）
         long __t1 = System.currentTimeMillis();
-        hookDialogBlocker();       // Dialog 弹窗（含促销弹层）
+        if (!shouldSkip("hookDialogBlocker")) hookDialogBlocker();       // Dialog 弹窗（含促销弹层）
         long __t2 = System.currentTimeMillis();
-        hookAdConfigGate();        // 广告位总闸（源码级，最关键的一层）
+        if (!shouldSkip("hookAdConfigGate")) hookAdConfigGate();        // 广告位总闸（源码级，最关键的一层）
         long __t3 = System.currentTimeMillis();
-        hookKnownAdViews();        // 广告 View 构造 + ViewGroup.addView / setVisibility 拦截
+        if (!shouldSkip("hookKnownAdViews")) hookKnownAdViews();        // 广告 View 构造 + ViewGroup.addView / setVisibility 拦截
         long __t4 = System.currentTimeMillis();
-        hookTextViewAdFilter();    // 文本广告
+        if (!shouldSkip("hookTextViewAdFilter")) hookTextViewAdFilter();    // 文本广告
         long __t5 = System.currentTimeMillis();
-        hookListenTimeGate();      // 畅听时长伪装（用户点开就要用，不能延后）
-        long __t6 = System.currentTimeMillis();
+        // ⚠️ v1.9.53：hookListenTimeGate 原本也在这批，但它内部要 expandVariants（首次需枚举
+        //    18 万个 dex 类名，实测 180ms）。用户点开播放在至少几秒之后，完全来得及 ——
+        //    移到后面的延迟批，同步批从 184ms 降到 ~4ms（Displayed 887ms → 接近禁用时的 497ms）。
         XposedBridge.log("[" + TAG + "] ⏱ 同步hook耗时(ms): activity=" + (__t1 - __t0)
                 + " dialog=" + (__t2 - __t1) + " adGate=" + (__t3 - __t2)
                 + " views=" + (__t4 - __t3) + " text=" + (__t5 - __t4)
-                + " listen=" + (__t6 - __t5) + " 合计=" + (__t6 - __t0));
+                + " 合计=" + (__t5 - __t0));
 
         // 其余全部丢后台线程，逐个注册、彼此让步，不占主线程
         final Runnable[] deferred = {
-                new Runnable() { public void run() { hookShortcutCleaner(); } },
-                new Runnable() { public void run() { hookAdSignals(); } },
-                new Runnable() { public void run() { hookDialogFragmentBlocker(); } },
-                new Runnable() { public void run() { hookListeningChapterAd(); } },      // v1.9.6
-                new Runnable() { public void run() { hookAdPopupOverlay(); } },          // v1.9.6
-                new Runnable() { public void run() { hookAbsQueueBottomSheetDialog(); } }, // v1.9.7
-                new Runnable() { public void run() { hookSilkSubwindowManager(); } },    // v1.9.7
-                new Runnable() { public void run() { hookMusicPatchAd(); } },            // v1.9.9
-                new Runnable() { public void run() { hookLynxAdBlocker(); } },           // v1.9.12
-                new Runnable() { public void run() { hookOneStopReaderAd(); } },         // v1.9.14
-                new Runnable() { public void run() { hookReaderAdLineFactory(); } },     // v1.9.18
-                new Runnable() { public void run() { hookVipPromotionPopup(); } },       // v1.9.19
-                new Runnable() { public void run() { hookFloatingPromoWindows(); } },    // v1.9.22
-                new Runnable() { public void run() { hookMainRecommendFloat(); } },      // v1.9.24
-                new Runnable() { public void run() { hookVoiceCastBlocker(); } },        // v1.9.23
-                new Runnable() { public void run() { hookAudioAdManager(); } },          // v1.9.24
-                new Runnable() { public void run() { hookPlayerUrlBlocker(); } },        // v1.9.26
-                new Runnable() { public void run() { hookCoinSheetPages(); } },          // v1.9.38
+                new Runnable() { public void run() { if (!shouldSkip("hookListenTimeGate")) hookListenTimeGate(); } },          // 畅听时长（原同步批，让位首屏）
+                new Runnable() { public void run() { if (!shouldSkip("hookShortcutCleaner")) hookShortcutCleaner(); } },
+                new Runnable() { public void run() { if (!shouldSkip("hookAdSignals")) hookAdSignals(); } },
+                new Runnable() { public void run() { if (!shouldSkip("hookDialogFragmentBlocker")) hookDialogFragmentBlocker(); } },
+                new Runnable() { public void run() { if (!shouldSkip("hookListeningChapterAd")) hookListeningChapterAd(); } },      // v1.9.6
+                new Runnable() { public void run() { if (!shouldSkip("hookAdPopupOverlay")) hookAdPopupOverlay(); } },          // v1.9.6
+                new Runnable() { public void run() { if (!shouldSkip("hookAbsQueueBottomSheetDialog")) hookAbsQueueBottomSheetDialog(); } }, // v1.9.7
+                new Runnable() { public void run() { if (!shouldSkip("hookSilkSubwindowManager")) hookSilkSubwindowManager(); } },    // v1.9.7
+                new Runnable() { public void run() { if (!shouldSkip("hookMusicPatchAd")) hookMusicPatchAd(); } },            // v1.9.9
+                new Runnable() { public void run() { if (!shouldSkip("hookLynxAdBlocker")) hookLynxAdBlocker(); } },           // v1.9.12
+                new Runnable() { public void run() { if (!shouldSkip("hookOneStopReaderAd")) hookOneStopReaderAd(); } },         // v1.9.14
+                new Runnable() { public void run() { if (!shouldSkip("hookReaderAdLineFactory")) hookReaderAdLineFactory(); } },     // v1.9.18
+                new Runnable() { public void run() { if (!shouldSkip("hookVipPromotionPopup")) hookVipPromotionPopup(); } },       // v1.9.19
+                new Runnable() { public void run() { if (!shouldSkip("hookFloatingPromoWindows")) hookFloatingPromoWindows(); } },    // v1.9.22
+                new Runnable() { public void run() { if (!shouldSkip("hookMainRecommendFloat")) hookMainRecommendFloat(); } },      // v1.9.24
+                new Runnable() { public void run() { if (!shouldSkip("hookVoiceCastBlocker")) hookVoiceCastBlocker(); } },        // v1.9.23
+                new Runnable() { public void run() { if (!shouldSkip("hookAudioAdManager")) hookAudioAdManager(); } },          // v1.9.24
+                new Runnable() { public void run() { if (!shouldSkip("hookPlayerUrlBlocker")) hookPlayerUrlBlocker(); } },        // v1.9.26
+                new Runnable() { public void run() { if (!shouldSkip("hookCoinSheetPages")) hookCoinSheetPages(); } },          // v1.9.38
                 // v1.9.42/43：MediaStyle 注入 + 灵动岛 opt-out 已移除。
                 // 干净 A/B 实测(2026-11-20)：模块日志 0 条(彻底无 hook)时黑条像素 1310，与装模块完全相同
                 // → 黑条是 Motorola SystemUI 灵动岛的预留黑底，与模块代码无关。
-                new Runnable() { public void run() { hookLiveContentPeekData(); } },
+                new Runnable() { public void run() { if (!shouldSkip("hookLiveContentPeekData")) hookLiveContentPeekData(); } },
                 new Runnable() { public void run() { scheduleAdSignalRetry(); } },
                 new Runnable() { public void run() { scheduleMineTreeDump(); } },        // v1.9.21 诊断
         };
@@ -895,16 +904,20 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** 优化版：首轮150ms延迟 + OnGlobalLayout(限频400ms)驱动，去掉300ms高频轮询 */
+    /** 优化版：首轮延迟 + OnGlobalLayout(限频400ms)驱动，去掉300ms高频轮询 */
     private void startHideWatch(final Activity act, final Handler h) {
-        final WeakReference<Activity> wref = new WeakReference<>(act);
-        // 首轮延迟一次扫描（等布局完成）
+        final WeakReference<Activity> wRef = new WeakReference<>(act);
+        // ★ v1.9.53：首轮扫描从 150ms 推迟到 1500ms。
+        //   hideAll 一次实测 40~60ms（scanAll 就占 30ms），而启动后 0~1.5 秒正是
+        //   番茄渲染首页/听歌页内容的关键窗口 —— 在主线程里插 50ms 的整树遍历，
+        //   用户看到的就是「首帧出来了但内容迟迟不填」。推迟到内容基本落定后再扫，
+        //   代价只是首屏广告可能闪现一下（比黑屏可接受）。
         h.postDelayed(new Runnable() {
             public void run() {
-                Activity a = wref.get();
+                Activity a = wRef.get();
                 if (a != null && !a.isFinishing()) { try { hideAll(a); } catch (Throwable ignored) {} }
             }
-        }, 150);
+        }, 1500);
         // OnGlobalLayout 驱动（免轮询）：
         // ⚠️ v1.9.21 重要修复：以前用 hasListenerAttached 布尔量「只挂一次」，
         //    结果第一个 onResume 的 Activity 是 SplashActivity —— listener 挂在开屏页的 decor 上，
@@ -971,7 +984,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 } catch (Throwable ignored) {}
                 h.postDelayed(this, 2000);
             }
-        }, 2000);
+        }, 3000);   // v1.9.53：首次触发 2000ms → 3000ms，让开首屏内容加载窗口
     }
 
     /** 找当前真的在前台的 Activity（优先「有窗口焦点」的那个，拿不到就退回第一个存活的）。 */
@@ -995,12 +1008,16 @@ public class MainHook implements IXposedHookLoadPackage {
         lastHideAllTime = now;
         int[] cnt = {0};
         if (readerAct != act) { readerAct = act; readerPage = 0; }
+        long __t0 = System.currentTimeMillis();
+        long __tA = __t0, __tB = __t0;
         try {
             View decor = act.getWindow().getDecorView();
             scanAll(decor, 0, cnt, act);
+            __tA = System.currentTimeMillis();
             scanRadioGroup(decor, cnt);
             scanReaderTopRightCoin(decor, cnt, act);
             scanListeningPageAds(act, cnt);
+            __tB = System.currentTimeMillis();
             hideKnownAdResources(act, cnt);
             // 强制扫描：遍历所有 View，通过 toString() 匹配广告关键词（覆盖非 TextView 的自绘广告）
             // 不做全树 forceScan：避免章节阅读时反复遍历造成卡顿；仅依赖精确资源/类名 hook
@@ -1009,6 +1026,14 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             scanAllWindows(act, cnt);
         } catch (Throwable ignored) {}
+        // ⏱ 诊断：只在意「慢的那几次」——启动阶段一次 hideAll 超过 30ms 就会明显拖慢首屏内容
+        long __t1 = System.currentTimeMillis();
+        long __total = __t1 - __t0;
+        if (__total >= 30) {
+            XposedBridge.log("[" + TAG + "] ⏱ hideAll " + __total + "ms (scanAll="
+                    + (__tA - __t0) + " scanRadio+coin+listen=" + (__tB - __tA)
+                    + " resIds=" + (__t1 - __tB) + ") 隐藏=" + cnt[0]);
+        }
         return cnt[0];
     }
 
@@ -3202,8 +3227,44 @@ public class MainHook implements IXposedHookLoadPackage {
      * <p>约束极严，避免误伤：只接受与 seed 同父包、且末段同为"单个小写字母"或"同名"的类；
      * vN 通配只对 seed 中确实含 {@code .kN.} 形态段的才启用。原 seed 永远保留在结果首位。</p>
      */
-    private String[] expandVariants(String[] seeds) {
-        LinkedHashSet<String> out = new LinkedHashSet<>();
+    private static boolean isIn(String[] arr, String s) {
+        if (arr == null || s == null) return false;
+        for (String x : arr) if (s.equals(x)) return true;
+        return false;
+    }
+
+    /**
+     * v1.9.53 排查开关：读 /data/data/com.xs.fm/files/fq_skip.txt，每行一个 hook 方法名，
+     * 命中就跳过该组注册（写 ALL 全跳过）。目的是「改一行文件 + 重启 App」就能二分定位，
+     * 不必每次改代码重编译（一次编译 50 秒，二分 20 组要跑十几轮）。
+     *
+     * <p>写文件：{@code adb shell "su -c 'echo hookAdConfigGate > /data/data/com.xs.fm/files/fq_skip.txt'"}
+     */
+    private java.util.Set<String> skipSet = null;
+
+    private boolean shouldSkip(String name) {
+        if (skipSet == null) {
+            java.util.Set<String> set = new java.util.HashSet<String>();
+            try {
+                java.io.File f = new java.io.File("/data/data/com.xs.fm/files/fq_skip.txt");
+                if (f.exists()) {
+                    java.io.BufferedReader r = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        line = line.trim();
+                        if (line.length() > 0 && line.charAt(0) != '#') set.add(line);
+                    }
+                    r.close();
+                }
+            } catch (Throwable ignored) {}
+            skipSet = set;
+            if (!set.isEmpty()) XposedBridge.log("[" + TAG + "] ⚠ 排查开关生效，跳过: " + set);
+        }
+        return skipSet.contains(name) || skipSet.contains("ALL");
+    }
+
+    private String[] expandVariants(String[] seeds) {        LinkedHashSet<String> out = new LinkedHashSet<>();
         for (String s : seeds) out.add(s);
         try {
             List<String> all = dexClassNames();
@@ -3229,17 +3290,12 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (seg.matches("k\\d+")) prx.append("k\\d+");
                     else prx.append(java.util.regex.Pattern.quote(seg));
                 }
-                String tailPat;
-                if (tailSingleLower) {
-                    tailPat = "[a-z]";
-                } else if (tail.matches("[a-z][0-9]")) {
-                    // v1.9.53：R8 也会把「字母+数字」的尾缀整体平移（6.8.0.32 的 wholeday.u0
-                    // → 6.8.4.32 的 wholeday.c1）。保持同样的「字母+数字」形态做通配，
-                    // 不扩散到单字母类，避免把无关类拉进来。
-                    tailPat = "[a-z][0-9]";
-                } else {
-                    tailPat = java.util.regex.Pattern.quote(tail);
-                }
+                // ⚠️ v1.9.53 教训：这里**不要**给「字母+数字」尾缀（如 u0/c1）加通配。
+                //   曾试过 `[a-z][0-9]` 通配，结果 wholeday/strategy 两个包一下子从 4 个变体
+                //   膨胀到 **92 个**，把一批无关类的 Q()/C() 一起 hook 掉 —— 实测导致首页
+                //   长时间空白（首帧出来了但内容一直是黑的，约 1 分钟）。这类「字母+数字」
+                //   平移改为在 seed 列表里显式写死新名字，宁可手动补一行。
+                String tailPat = tailSingleLower ? "[a-z]" : java.util.regex.Pattern.quote(tail);
                 java.util.regex.Pattern pat = java.util.regex.Pattern.compile(prx + "\\." + tailPat);
                 for (String cn : all) {
                     if (!cn.startsWith(fixedPrefix)) continue;
@@ -3251,7 +3307,18 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.log("[" + TAG + "] expandVariants 失败(用原seed): " + t);
         }
         if (out.size() > seeds.length) {
-            XposedBridge.log("[" + TAG + "] 版本自适应: 目标从 " + seeds.length + " 扩展到 " + out.size() + " 个变体");
+            // 打印实际命中的类名（不只是数量）—— 混淆扩展必须是「看得见」的，
+            // 才能人工确认没把无关类拉进来。seed 自身打 ★ 标记。
+            StringBuilder sb = new StringBuilder();
+            int n = 0;
+            for (String s : out) {
+                if (n++ >= 12) { sb.append(" …共").append(out.size()); break; }
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(isIn(seeds, s) ? "★" : "").append(s.substring(s.lastIndexOf('.') + 1));
+            }
+            String pkg = seeds[0].substring(0, seeds[0].lastIndexOf('.'));
+            XposedBridge.log("[" + TAG + "] 版本自适应 " + seeds.length + "→" + out.size()
+                    + " @ " + pkg + ": " + sb);
         }
         return out.toArray(new String[0]);
     }
